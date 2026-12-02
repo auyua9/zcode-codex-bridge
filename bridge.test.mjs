@@ -205,6 +205,14 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     return;
   }
   if (message.method === 'thread/start') {
+    const provider = message.params.config?.['model_providers.zcode_http'];
+    if (message.params.modelProvider !== 'zcode_http'
+      || provider?.wire_api !== 'responses'
+      || provider?.requires_openai_auth !== true
+      || provider?.supports_websockets !== false) {
+      send({ id: message.id, error: { message: 'HTTP-only provider was not forced' } });
+      return;
+    }
     threadNumber += 1;
     send({ id: message.id, result: { thread: { id: 'thread-' + threadNumber } } });
     return;
@@ -252,34 +260,38 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   assert.match(second.text, /:second$/);
 });
 
-test('times out a stuck turn/start control request and restarts app-server', async (t) => {
+test('isolates one stuck turn/start while seven sibling turns finish on the same app-server', async (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'codex-app-server-timeout-test-'));
   const executable = join(directory, 'fake-stuck-app-server');
-  const marker = join(directory, 'first-process-started');
+  const startsFile = join(directory, 'starts.txt');
+  writeFileSync(startsFile, '0');
   writeFileSync(executable, `#!/usr/bin/env node
 const fs = require('node:fs');
 const readline = require('node:readline');
-const marker = ${JSON.stringify(marker)};
-const shouldHang = !fs.existsSync(marker);
-if (shouldHang) fs.writeFileSync(marker, '1');
+const startsFile = ${JSON.stringify(startsFile)};
+fs.writeFileSync(startsFile, String(Number(fs.readFileSync(startsFile, 'utf8')) + 1));
+let threadNumber = 0;
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\\n');
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const message = JSON.parse(line);
   if (message.method === 'initialized') return;
   if (message.method === 'initialize') return send({ id: message.id, result: {} });
+  if (message.method === 'thread/list') return send({ id: message.id, result: { data: [] } });
   if (message.method === 'thread/start') {
-    return send({ id: message.id, result: { thread: { id: 'thread-timeout' } } });
+    threadNumber += 1;
+    return send({ id: message.id, result: { thread: { id: 'thread-' + threadNumber } } });
   }
-  if (message.method === 'turn/start' && shouldHang) return;
   if (message.method === 'turn/start') {
-    const turnId = 'turn-recovered';
+    const prompt = message.params.input[0].text;
+    if (prompt === 'hang') return;
+    const turnId = 'turn-' + message.id;
     send({ id: message.id, result: { turn: { id: turnId, items: [], status: 'inProgress' } } });
     setTimeout(() => send({ method: 'turn/completed', params: {
       threadId: message.params.threadId,
       turn: { id: turnId, status: 'completed', error: null, items: [
-        { id: 'item-recovered', type: 'agentMessage', text: 'recovered' },
+        { id: 'item-' + message.id, type: 'agentMessage', text: process.pid + ':' + prompt },
       ] },
-    } }), 5);
+    } }), 25);
   }
 });
 `);
@@ -295,18 +307,341 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     rmSync(directory, { recursive: true, force: true });
   });
 
-  const started = Date.now();
-  await assert.rejects(
+  const hung = assert.rejects(
     runner({ prompt: 'hang', cwd: realpathSync('/tmp'), codexModel: 'gpt-5.6-sol' }),
     /timed out/,
   );
-  assert.ok(Date.now() - started < 2_000);
+  const siblings = Array.from({ length: 7 }, (_, index) => runner({
+    prompt: `sentinel-${index}`,
+    cwd: realpathSync('/tmp'),
+    codexModel: 'gpt-5.6-sol',
+  }));
+  await hung;
+  const siblingResults = await Promise.all(siblings);
+  assert.equal(new Set(siblingResults.map((result) => result.text.split(':')[0])).size, 1);
+  assert.deepEqual(
+    siblingResults.map((result) => result.text.split(':')[1]).sort(),
+    Array.from({ length: 7 }, (_, index) => `sentinel-${index}`).sort(),
+  );
   const recovered = await runner({
     prompt: 'recover',
     cwd: realpathSync('/tmp'),
     codexModel: 'gpt-5.6-sol',
   });
+  assert.match(recovered.text, /:recover$/);
+  assert.equal(readFileSync(startsFile, 'utf8'), '1');
+  assert.deepEqual(runner.getStatus(), {
+    ready: true,
+    app_server_pid: runner.getStatus().app_server_pid,
+    transport: 'http',
+    active_runs: 0,
+    active_turns: 0,
+    pending_control_requests: 0,
+    recovery_pending: false,
+    app_server_resets: 0,
+    collateral_turns: 0,
+    control_probe_failures: 0,
+    control_timeouts: 1,
+    last_control_success_at: runner.getStatus().last_control_success_at,
+    last_reset_at: null,
+    last_reset_reason: null,
+    last_success_at: runner.getStatus().last_success_at,
+    upstream_reconnects: 0,
+  });
+});
+
+test('defers a failed control-plane recovery until seven sibling turns finish', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'codex-app-server-probe-failure-test-'));
+  const executable = join(directory, 'fake-probe-failure-app-server');
+  const startsFile = join(directory, 'starts.txt');
+  writeFileSync(startsFile, '0');
+  writeFileSync(executable, `#!/usr/bin/env node
+const fs = require('node:fs');
+const readline = require('node:readline');
+const startsFile = ${JSON.stringify(startsFile)};
+const starts = Number(fs.readFileSync(startsFile, 'utf8')) + 1;
+fs.writeFileSync(startsFile, String(starts));
+let threadNumber = 0;
+const send = (message) => process.stdout.write(JSON.stringify(message) + '\\n');
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const message = JSON.parse(line);
+  if (message.method === 'initialized') return;
+  if (message.method === 'initialize') return send({ id: message.id, result: {} });
+  if (message.method === 'thread/list' && starts === 1) return;
+  if (message.method === 'thread/list') return send({ id: message.id, result: { data: [] } });
+  if (message.method === 'thread/start') {
+    threadNumber += 1;
+    return send({ id: message.id, result: { thread: { id: 'thread-' + starts + '-' + threadNumber } } });
+  }
+  if (message.method === 'turn/start') {
+    const prompt = message.params.input[0].text;
+    if (starts === 1 && prompt === 'hang') return;
+    const turnId = 'turn-' + message.id;
+    send({ id: message.id, result: { turn: { id: turnId, items: [], status: 'inProgress' } } });
+    setTimeout(() => send({ method: 'turn/completed', params: {
+      threadId: message.params.threadId,
+      turn: { id: turnId, status: 'completed', error: null, items: [
+        { id: 'item-' + message.id, type: 'agentMessage', text: process.pid + ':' + prompt },
+      ] },
+    } }), starts === 1 ? 2_500 : 10);
+  }
+});
+`);
+  chmodSync(executable, 0o755);
+  const runner = createAppServerRunner({
+    executable,
+    appServerArgs: [],
+    controlTimeoutMs: 1_000,
+    resetKillTimeoutMs: 40,
+    timeoutMs: 5_000,
+  });
+  t.after(async () => {
+    await runner.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  const hung = assert.rejects(
+    runner({ prompt: 'hang', cwd: realpathSync('/tmp'), codexModel: 'gpt-5.6-sol' }),
+    /timed out/,
+  );
+  const siblings = Array.from({ length: 7 }, (_, index) => runner({
+    prompt: `sentinel-${index}`,
+    cwd: realpathSync('/tmp'),
+    codexModel: 'gpt-5.6-sol',
+  }));
+  await hung;
+  for (let attempt = 0; attempt < 200 && !runner.getStatus().recovery_pending; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(runner.getStatus().recovery_pending, true);
+  await assert.rejects(
+    runner({ prompt: 'new-after-failed-probe', cwd: realpathSync('/tmp'), codexModel: 'gpt-5.6-sol' }),
+    /recovering/,
+  );
+  const siblingResults = await Promise.all(siblings);
+  assert.deepEqual(
+    siblingResults.map((result) => result.text.split(':')[1]).sort(),
+    Array.from({ length: 7 }, (_, index) => `sentinel-${index}`).sort(),
+  );
+  const recovered = await runner({
+    prompt: 'recover',
+    cwd: realpathSync('/tmp'),
+    codexModel: 'gpt-5.6-sol',
+  });
+  assert.match(recovered.text, /:recover$/);
+  assert.equal(readFileSync(startsFile, 'utf8'), '2');
+  const status = runner.getStatus();
+  assert.equal(status.app_server_resets, 1);
+  assert.equal(status.collateral_turns, 0);
+  assert.equal(status.control_probe_failures, 1);
+  assert.equal(status.control_timeouts, 2);
+  assert.equal(status.recovery_pending, false);
+  assert.equal(status.ready, true);
+});
+
+test('interrupts a turn whose turn/start acknowledgement arrives after timeout', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'codex-app-server-late-ack-test-'));
+  const executable = join(directory, 'fake-late-ack-app-server');
+  const stateFile = join(directory, 'state.json');
+  writeFileSync(stateFile, JSON.stringify({ interrupted: 0 }));
+  writeFileSync(executable, `#!/usr/bin/env node
+const fs = require('node:fs');
+const readline = require('node:readline');
+const stateFile = ${JSON.stringify(stateFile)};
+const send = (message) => process.stdout.write(JSON.stringify(message) + '\\n');
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const message = JSON.parse(line);
+  if (message.method === 'initialized') return;
+  if (message.method === 'initialize') return send({ id: message.id, result: {} });
+  if (message.method === 'thread/list') return send({ id: message.id, result: { data: [] } });
+  if (message.method === 'thread/start') {
+    return send({ id: message.id, result: { thread: { id: 'thread-late' } } });
+  }
+  if (message.method === 'turn/start') {
+    return setTimeout(() => send({ id: message.id, result: {
+      turn: { id: 'turn-late', items: [], status: 'inProgress' },
+    } }), 1_200);
+  }
+  if (message.method === 'turn/interrupt') {
+    fs.writeFileSync(stateFile, JSON.stringify({ interrupted: 1 }));
+    return send({ id: message.id, result: {} });
+  }
+});
+`);
+  chmodSync(executable, 0o755);
+  const runner = createAppServerRunner({
+    executable,
+    appServerArgs: [],
+    controlTimeoutMs: 1_000,
+    timeoutMs: 5_000,
+  });
+  t.after(async () => {
+    await runner.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runner({ prompt: 'late', cwd: realpathSync('/tmp'), codexModel: 'gpt-5.6-sol' }),
+    /timed out/,
+  );
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (JSON.parse(readFileSync(stateFile, 'utf8')).interrupted === 1) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.deepEqual(JSON.parse(readFileSync(stateFile, 'utf8')), { interrupted: 1 });
+  assert.equal(runner.getStatus().app_server_resets, 0);
+});
+
+test('resets the app-server when a late turn cannot be interrupted', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'codex-app-server-late-interrupt-failure-test-'));
+  const executable = join(directory, 'fake-late-interrupt-failure-app-server');
+  const stateFile = join(directory, 'state.json');
+  writeFileSync(stateFile, JSON.stringify({ backendAction: 0, interrupts: 0, starts: 0 }));
+  writeFileSync(executable, `#!/usr/bin/env node
+const fs = require('node:fs');
+const readline = require('node:readline');
+const stateFile = ${JSON.stringify(stateFile)};
+const update = (key) => {
+  const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  state[key] += 1;
+  fs.writeFileSync(stateFile, JSON.stringify(state));
+  return state;
+};
+const starts = update('starts').starts;
+const send = (message) => process.stdout.write(JSON.stringify(message) + '\\n');
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const message = JSON.parse(line);
+  if (message.method === 'initialized') return;
+  if (message.method === 'initialize') return send({ id: message.id, result: {} });
+  if (message.method === 'thread/list') return send({ id: message.id, result: { data: [] } });
+  if (message.method === 'thread/start') {
+    return send({ id: message.id, result: { thread: { id: 'thread-' + starts } } });
+  }
+  if (message.method === 'turn/start' && starts === 1) {
+    return setTimeout(() => {
+      send({ id: message.id, result: { turn: { id: 'turn-late', status: 'inProgress' } } });
+      setTimeout(() => update('backendAction'), 1_400);
+    }, 1_200);
+  }
+  if (message.method === 'turn/start') {
+    send({ id: message.id, result: { turn: { id: 'turn-recovered', status: 'inProgress' } } });
+    return setTimeout(() => send({ method: 'turn/completed', params: {
+      threadId: message.params.threadId,
+      turn: { id: 'turn-recovered', status: 'completed', items: [
+        { id: 'item-recovered', type: 'agentMessage', text: 'recovered' },
+      ] },
+    } }), 10);
+  }
+  if (message.method === 'turn/interrupt' && starts === 1) {
+    update('interrupts');
+    return;
+  }
+});
+`);
+  chmodSync(executable, 0o755);
+  const runner = createAppServerRunner({
+    executable,
+    appServerArgs: [],
+    controlTimeoutMs: 1_000,
+    recoveryDrainTimeoutMs: 3_000,
+    resetKillTimeoutMs: 40,
+    timeoutMs: 5_000,
+  });
+  t.after(async () => {
+    await runner.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runner({ prompt: 'late', cwd: realpathSync('/tmp'), codexModel: 'gpt-5.6-sol' }),
+    /timed out/,
+  );
+  for (let attempt = 0; attempt < 200 && runner.getStatus().app_server_resets === 0; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const recovered = await runner({ prompt: 'recover', cwd: realpathSync('/tmp'), codexModel: 'gpt-5.6-sol' });
   assert.equal(recovered.text, 'recovered');
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.deepEqual(JSON.parse(readFileSync(stateFile, 'utf8')), {
+    backendAction: 0,
+    interrupts: 1,
+    starts: 2,
+  });
+  assert.equal(runner.getStatus().app_server_resets, 1);
+});
+
+test('resets the app-server when a turn/start acknowledgement misses the tombstone window', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'codex-app-server-tombstone-expiry-test-'));
+  const executable = join(directory, 'fake-tombstone-expiry-app-server');
+  const stateFile = join(directory, 'state.json');
+  writeFileSync(stateFile, JSON.stringify({ backendAction: 0, starts: 0 }));
+  writeFileSync(executable, `#!/usr/bin/env node
+const fs = require('node:fs');
+const readline = require('node:readline');
+const stateFile = ${JSON.stringify(stateFile)};
+const update = (key) => {
+  const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  state[key] += 1;
+  fs.writeFileSync(stateFile, JSON.stringify(state));
+  return state;
+};
+const starts = update('starts').starts;
+const send = (message) => process.stdout.write(JSON.stringify(message) + '\\n');
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const message = JSON.parse(line);
+  if (message.method === 'initialized') return;
+  if (message.method === 'initialize') return send({ id: message.id, result: {} });
+  if (message.method === 'thread/list') return send({ id: message.id, result: { data: [] } });
+  if (message.method === 'thread/start') {
+    return send({ id: message.id, result: { thread: { id: 'thread-' + starts } } });
+  }
+  if (message.method === 'turn/start' && starts === 1) {
+    return setTimeout(() => {
+      send({ id: message.id, result: { turn: { id: 'turn-too-late', status: 'inProgress' } } });
+      setTimeout(() => update('backendAction'), 200);
+    }, 2_200);
+  }
+  if (message.method === 'turn/start') {
+    send({ id: message.id, result: { turn: { id: 'turn-recovered', status: 'inProgress' } } });
+    return setTimeout(() => send({ method: 'turn/completed', params: {
+      threadId: message.params.threadId,
+      turn: { id: 'turn-recovered', status: 'completed', items: [
+        { id: 'item-recovered', type: 'agentMessage', text: 'recovered' },
+      ] },
+    } }), 10);
+  }
+});
+`);
+  chmodSync(executable, 0o755);
+  const runner = createAppServerRunner({
+    executable,
+    appServerArgs: [],
+    controlTimeoutMs: 1_000,
+    recoveryDrainTimeoutMs: 400,
+    resetKillTimeoutMs: 40,
+    timeoutMs: 5_000,
+  });
+  t.after(async () => {
+    await runner.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    runner({ prompt: 'too-late', cwd: realpathSync('/tmp'), codexModel: 'gpt-5.6-sol' }),
+    /timed out/,
+  );
+  for (let attempt = 0; attempt < 150 && runner.getStatus().app_server_resets === 0; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const recovered = await runner({ prompt: 'recover', cwd: realpathSync('/tmp'), codexModel: 'gpt-5.6-sol' });
+  assert.equal(recovered.text, 'recovered');
+  await new Promise((resolve) => setTimeout(resolve, 1_200));
+  assert.deepEqual(JSON.parse(readFileSync(stateFile, 'utf8')), { backendAction: 0, starts: 2 });
+  assert.equal(runner.getStatus().app_server_resets, 1);
+});
+
+test('rejects transport typos instead of silently enabling WebSockets', () => {
+  assert.throws(() => createAppServerRunner({ transport: 'htpp' }), /must be http/);
 });
 
 test('does not let a stale app-server close clobber the replacement process', async (t) => {
@@ -351,6 +686,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     executable,
     appServerArgs: [],
     controlTimeoutMs: 1_000,
+    initializeTimeoutMs: 1_000,
     resetKillTimeoutMs: 40,
     timeoutMs: 2_000,
   });
@@ -440,6 +776,112 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     completed: 0,
     interrupted: 1,
     started: 1,
+  });
+});
+
+test('fails closed when cancellation, turn timeout, or tool-call interrupts are not acknowledged', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'codex-app-server-interrupt-fail-closed-test-'));
+  const executable = join(directory, 'fake-unacknowledged-interrupt-app-server');
+  const stateFile = join(directory, 'state.json');
+  writeFileSync(stateFile, JSON.stringify({ interrupts: 0, starts: 0, turns: 0 }));
+  writeFileSync(executable, `#!/usr/bin/env node
+const fs = require('node:fs');
+const readline = require('node:readline');
+const stateFile = ${JSON.stringify(stateFile)};
+const update = (key) => {
+  const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  state[key] += 1;
+  fs.writeFileSync(stateFile, JSON.stringify(state));
+  return state;
+};
+const starts = update('starts').starts;
+const send = (message) => process.stdout.write(JSON.stringify(message) + '\\n');
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const message = JSON.parse(line);
+  if (message.method === 'initialized') return;
+  if (message.method === 'initialize') return send({ id: message.id, result: {} });
+  if (message.method === 'thread/list') return send({ id: message.id, result: { data: [] } });
+  if (message.method === 'thread/start') {
+    return send({ id: message.id, result: { thread: { id: 'thread-' + starts } } });
+  }
+  if (message.method === 'turn/start') {
+    update('turns');
+    const threadId = message.params.threadId;
+    const turnId = 'turn-' + starts;
+    send({ id: message.id, result: { turn: { id: turnId, status: 'inProgress' } } });
+    if (message.params.input[0].text.startsWith('tool')) {
+      setTimeout(() => send({ id: 'tool-request-' + starts, method: 'item/tool/call', params: {
+        threadId,
+        turnId,
+        callId: 'call-' + starts,
+        tool: message.params.dynamicTools?.[0]?.name || 'Lookup',
+        arguments: '{}',
+      } }), 20);
+    }
+    return;
+  }
+  if (message.method === 'turn/interrupt') {
+    update('interrupts');
+    return;
+  }
+});
+`);
+  chmodSync(executable, 0o755);
+  const runner = createAppServerRunner({
+    executable,
+    appServerArgs: [],
+    controlTimeoutMs: 500,
+    initializeTimeoutMs: 5_000,
+    recoveryDrainTimeoutMs: 1_000,
+    resetKillTimeoutMs: 40,
+    timeoutMs: 1_500,
+  });
+  t.after(async () => {
+    await runner.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const waitForResets = async (expected) => {
+    for (let attempt = 0; attempt < 200 && runner.getStatus().app_server_resets < expected; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(runner.getStatus().app_server_resets, expected);
+  };
+
+  const controller = new AbortController();
+  const cancelled = assert.rejects(
+    runner({ prompt: 'cancel', cwd: realpathSync('/tmp'), codexModel: 'gpt-5.6-sol', signal: controller.signal }),
+    /cancelled/,
+  );
+  for (let attempt = 0; attempt < 100 && JSON.parse(readFileSync(stateFile, 'utf8')).turns < 1; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  controller.abort();
+  await cancelled;
+  await waitForResets(1);
+
+  await assert.rejects(
+    runner({ prompt: 'timeout', cwd: realpathSync('/tmp'), codexModel: 'gpt-5.6-sol' }),
+    /timed out/,
+  );
+  await waitForResets(2);
+
+  await assert.rejects(
+    runner({
+      prompt: 'tool',
+      cwd: realpathSync('/tmp'),
+      codexModel: 'gpt-5.6-sol',
+      tools: [{
+        type: 'function',
+        function: { name: 'Lookup', description: 'lookup', parameters: { type: 'object', properties: {} } },
+      }],
+    }),
+    /timed out|interrupt/,
+  );
+  await waitForResets(3);
+  assert.deepEqual(JSON.parse(readFileSync(stateFile, 'utf8')), {
+    interrupts: 3,
+    starts: 3,
+    turns: 3,
   });
 });
 
@@ -1090,4 +1532,26 @@ test('reports health and validates malformed completion requests', async (t) => 
     body: '{not-json',
   });
   assert.equal(malformed.status, 500);
+});
+
+test('reports degraded health while app-server recovery is pending', async (t) => {
+  const runner = async () => ({ text: 'unused' });
+  runner.getStatus = () => ({
+    ready: false,
+    transport: 'http',
+    recovery_pending: true,
+    app_server_resets: 1,
+  });
+  const server = createBridgeServer({ apiKey: 'test-key', runner, logger: () => {} });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const { port } = server.address();
+  const response = await fetch(`http://127.0.0.1:${port}/healthz`, {
+    headers: { authorization: 'Bearer test-key' },
+  });
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.status, 'degraded');
+  assert.equal(body.backend_status.recovery_pending, true);
 });

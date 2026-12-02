@@ -24,6 +24,14 @@ const DEFAULT_CODEX_MODEL = 'gpt-5.6-sol';
 const DEFAULT_APP_SERVER_BIN = 'codex';
 const DEFAULT_TIMEOUT_MS = 45 * 60 * 1000;
 const MAX_STDOUT_BYTES = 16 * 1024 * 1024;
+const HTTP_PROVIDER_ID = 'zcode_http';
+const HTTP_PROVIDER = Object.freeze({
+  name: 'OpenAI HTTP',
+  base_url: 'https://chatgpt.com/backend-api/codex',
+  wire_api: 'responses',
+  requires_openai_auth: true,
+  supports_websockets: false,
+});
 
 function contentToText(content) {
   if (typeof content === 'string') return content;
@@ -404,15 +412,38 @@ export function createAppServerRunner({
   appServerArgs = ['app-server', '--stdio'],
   timeoutMs = Number(process.env.CODEX_BRIDGE_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS,
   controlTimeoutMs = Math.min(30_000, timeoutMs),
+  initializeTimeoutMs = Math.max(5_000, controlTimeoutMs),
   resetKillTimeoutMs = 2_000,
+  recoveryDrainTimeoutMs = Math.min(60_000, timeoutMs),
+  transport = process.env.CODEX_BRIDGE_TRANSPORT || 'http',
 } = {}) {
+  if (transport !== 'http') {
+    throw new Error('CODEX_BRIDGE_TRANSPORT must be http');
+  }
   let child = null;
   let starting = null;
+  let initialized = false;
+  let activeRuns = 0;
   let nextRequestId = 1;
   let intentionalClose = false;
   let resetting = null;
+  let controlProbe = null;
+  let pendingResetError = null;
+  let recoveryDrainTimer = null;
   const pending = new Map();
   const turns = new Map();
+  const timedOutTurnStarts = new Map();
+  const telemetry = {
+    appServerResets: 0,
+    collateralTurns: 0,
+    controlProbeFailures: 0,
+    controlTimeouts: 0,
+    lastControlSuccessAt: null,
+    lastResetAt: null,
+    lastResetReason: null,
+    lastSuccessAt: null,
+    upstreamReconnects: 0,
+  };
 
   const writeMessage = (message) => {
     if (!child?.stdin?.writable) throw new Error('Codex app-server is not writable');
@@ -430,8 +461,18 @@ export function createAppServerRunner({
     if (resetting) return resetting;
     const target = child;
     if (!target) return Promise.resolve();
+    telemetry.appServerResets += 1;
+    telemetry.collateralTurns += turns.size;
+    telemetry.lastResetAt = new Date().toISOString();
+    telemetry.lastResetReason = error?.message || 'unknown';
+    clearTimeout(recoveryDrainTimer);
+    recoveryDrainTimer = null;
+    pendingResetError = null;
+    for (const tombstone of timedOutTurnStarts.values()) clearTimeout(tombstone.timer);
+    timedOutTurnStarts.clear();
     child = null;
     starting = null;
+    initialized = false;
     rejectAll(error);
     resetting = new Promise((resolve) => {
       let finished = false;
@@ -452,9 +493,34 @@ export function createAppServerRunner({
     return resetting;
   };
 
+  const maybeResetWhenIdle = () => {
+    if (!pendingResetError || pending.size > 0 || turns.size > 0 || activeRuns > 0 || resetting) return;
+    const error = pendingResetError;
+    pendingResetError = null;
+    void resetAppServer(error);
+  };
+
+  const scheduleResetWhenIdle = (error) => {
+    pendingResetError ??= error;
+    if (!recoveryDrainTimer) {
+      recoveryDrainTimer = setTimeout(() => {
+        recoveryDrainTimer = null;
+        if (!pendingResetError || resetting) return;
+        const drainError = pendingResetError;
+        pendingResetError = null;
+        void resetAppServer(new Error(
+          `${drainError.message}; recovery drain exceeded ${recoveryDrainTimeoutMs}ms`,
+        ));
+      }, recoveryDrainTimeoutMs);
+      recoveryDrainTimer.unref?.();
+    }
+    maybeResetWhenIdle();
+  };
+
   const rawRequest = (method, params, {
     signal,
     requestTimeoutMs = controlTimeoutMs,
+    recoverOnTimeout = true,
   } = {}) => new Promise((resolve, reject) => {
     const id = nextRequestId;
     nextRequestId += 1;
@@ -467,10 +533,14 @@ export function createAppServerRunner({
       clearTimeout(timer);
       signal?.removeEventListener('abort', abort);
       pending.delete(id);
+      maybeResetWhenIdle();
       callback(value);
     };
     const request = {
-      resolve: (value) => finish(resolve, value),
+      resolve: (value) => {
+        telemetry.lastControlSuccessAt = new Date().toISOString();
+        finish(resolve, value);
+      },
       reject: (error) => finish(reject, error),
     };
     pending.set(id, request);
@@ -485,13 +555,54 @@ export function createAppServerRunner({
       settled = true;
       signal?.removeEventListener('abort', abort);
       pending.delete(id);
-      void resetAppServer(error).finally(() => reject(error));
+      telemetry.controlTimeouts += 1;
+      if (method === 'turn/start' && typeof params?.threadId === 'string') {
+        const tombstoneTimer = setTimeout(() => {
+          if (!timedOutTurnStarts.delete(id)) return;
+          scheduleResetWhenIdle(new Error(
+            `Codex app-server turn/start acknowledgement did not arrive within ${recoveryDrainTimeoutMs}ms`,
+          ));
+        }, recoveryDrainTimeoutMs);
+        tombstoneTimer.unref?.();
+        timedOutTurnStarts.set(id, { threadId: params.threadId, timer: tombstoneTimer });
+      }
+      maybeResetWhenIdle();
+      reject(error);
+      if (!recoverOnTimeout) return;
+      if (method === 'initialize') {
+        scheduleResetWhenIdle(error);
+        return;
+      }
+      if (!controlProbe) {
+        const probeTimeoutMs = Math.max(100, Math.min(5_000, controlTimeoutMs));
+        controlProbe = rawRequest('thread/list', { limit: 1 }, {
+          requestTimeoutMs: probeTimeoutMs,
+          recoverOnTimeout: false,
+        }).catch((probeError) => {
+          telemetry.controlProbeFailures += 1;
+          scheduleResetWhenIdle(new Error(
+            `Codex app-server control plane failed after ${method} timeout: ${probeError.message}`,
+          ));
+        }).finally(() => {
+          controlProbe = null;
+          maybeResetWhenIdle();
+        });
+      }
     }, requestTimeoutMs);
     try {
       writeMessage({ id, method, params });
     } catch (error) {
       request.reject(error);
     }
+  });
+
+  const interruptTurn = (threadId, turnId, failureContext = 'turn interrupt') => rawRequest(
+    'turn/interrupt',
+    { threadId, turnId },
+    { recoverOnTimeout: false },
+  ).catch((error) => {
+    scheduleResetWhenIdle(new Error(`Codex app-server ${failureContext} failed: ${error.message}`));
+    throw error;
   });
 
   const respondToServerRequest = (message) => {
@@ -535,10 +646,7 @@ export function createAppServerRunner({
         if (!isDuplicate && turn.interruptAcknowledged) settleToolCalls();
         if (!turn.interruptPending) {
           turn.interruptPending = true;
-          rawRequest('turn/interrupt', {
-            threadId: params.threadId,
-            turnId: params.turnId,
-          }).then(
+          interruptTurn(params.threadId, params.turnId, 'tool-call interrupt').then(
             () => {
               turn.interruptAcknowledged = true;
               settleToolCalls();
@@ -635,7 +743,18 @@ export function createAppServerRunner({
     }
     if (message.id != null) {
       const request = pending.get(message.id);
-      if (!request) return;
+      if (!request) {
+        const tombstone = timedOutTurnStarts.get(message.id);
+        if (tombstone) {
+          clearTimeout(tombstone.timer);
+          timedOutTurnStarts.delete(message.id);
+          const turnId = message.result?.turn?.id;
+          if (typeof turnId === 'string') {
+            interruptTurn(tombstone.threadId, turnId, 'late turn/start interrupt').catch(() => {});
+          }
+        }
+        return;
+      }
       if (message.error) request.reject(new Error(message.error.message || 'Codex app-server request failed'));
       else request.resolve(message.result);
       return;
@@ -648,6 +767,7 @@ export function createAppServerRunner({
     if (starting) return starting;
     intentionalClose = false;
     starting = new Promise((resolve, reject) => {
+      initialized = false;
       const spawnedChild = spawn(executable, appServerArgs, {
         env: process.env,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -655,6 +775,7 @@ export function createAppServerRunner({
       child = spawnedChild;
       let processLineBuffer = '';
       let processStderr = '';
+      let stderrLineBuffer = '';
       spawnedChild.stdout.on('data', (chunk) => {
         processLineBuffer += chunk.toString('utf8');
         const lines = processLineBuffer.split(/\r?\n/);
@@ -662,7 +783,16 @@ export function createAppServerRunner({
         for (const line of lines) handleLine(line);
       });
       spawnedChild.stderr.on('data', (chunk) => {
-        processStderr = `${processStderr}${chunk}`.slice(-16_000);
+        const diagnostic = chunk.toString('utf8');
+        processStderr = `${processStderr}${diagnostic}`.slice(-16_000);
+        stderrLineBuffer += diagnostic;
+        const lines = stderrLineBuffer.split(/\r?\n/);
+        stderrLineBuffer = lines.pop() ?? '';
+        for (const line of lines) {
+          if (/Reconnecting\.\.\. \d+\/\d+|Connection reset by peer|failed to connect to Responses WebSocket/i.test(line)) {
+            telemetry.upstreamReconnects += 1;
+          }
+        }
       });
       spawnedChild.stdin.on('error', (error) => {
         if (child === spawnedChild) {
@@ -682,13 +812,15 @@ export function createAppServerRunner({
           : `Codex app-server exited with status ${code}: ${processStderr.trim() || 'no diagnostic'}`);
         child = null;
         starting = null;
+        initialized = false;
         rejectAll(error);
       });
       rawRequest('initialize', {
         clientInfo: { name: 'zcode-codex-bridge', title: 'ZCode Codex Bridge', version: '1.0.0' },
         capabilities: { experimentalApi: true },
-      }).then(() => {
+      }, { requestTimeoutMs: initializeTimeoutMs }).then(() => {
         writeMessage({ method: 'initialized' });
+        initialized = true;
         resolve();
       }, (error) => {
         starting = null;
@@ -713,14 +845,21 @@ export function createAppServerRunner({
     tools,
     toolChoice,
   }) => {
-    if (signal?.aborted) throw new Error('Codex request cancelled');
-    await start();
+    if (resetting) await resetting;
+    if (pendingResetError) throw new Error('Codex app-server is recovering; retry shortly');
+    activeRuns += 1;
+    try {
+      if (signal?.aborted) throw new Error('Codex request cancelled');
+      await start();
     const {
       dynamicTools,
       aliasToOriginal,
       originalToAlias,
     } = prepareAppServerTools(tools);
     const threadConfig = {};
+    if (transport === 'http') {
+      threadConfig[`model_providers.${HTTP_PROVIDER_ID}`] = { ...HTTP_PROVIDER };
+    }
     if (dynamicTools.length > 0) {
       for (const feature of [
         'shell_tool',
@@ -748,6 +887,7 @@ export function createAppServerRunner({
       ...(dynamicTools.length > 0 ? { dynamicTools } : {}),
       ephemeral: true,
       model: codexModel,
+      ...(transport === 'http' ? { modelProvider: HTTP_PROVIDER_ID } : {}),
       sandbox: dynamicTools.length > 0 ? 'read-only' : 'workspace-write',
       ...(Object.keys(threadConfig).length > 0 ? { config: threadConfig } : {}),
     }, { signal });
@@ -781,18 +921,20 @@ export function createAppServerRunner({
           clearTimeout(context.toolSettleTimer);
           signal?.removeEventListener('abort', abort);
           turns.delete(threadId);
+          if (!error) telemetry.lastSuccessAt = new Date().toISOString();
+          maybeResetWhenIdle();
           if (error) reject(error);
           else resolve(value);
         },
       };
       turns.set(threadId, context);
       abort = () => {
-        if (turnId) rawRequest('turn/interrupt', { threadId, turnId }).catch(() => {});
+        if (turnId) interruptTurn(threadId, turnId, 'cancellation interrupt').catch(() => {});
         context.finish(new Error('Codex request cancelled'));
       };
       signal?.addEventListener('abort', abort, { once: true });
       timeout = setTimeout(() => {
-        if (turnId) rawRequest('turn/interrupt', { threadId, turnId }).catch(() => {});
+        if (turnId) interruptTurn(threadId, turnId, 'turn-timeout interrupt').catch(() => {});
         context.finish(new Error(`Codex request timed out after ${timeoutMs}ms`));
       }, timeoutMs);
     });
@@ -817,13 +959,22 @@ export function createAppServerRunner({
     } catch (error) {
       turns.get(threadId)?.finish(error);
     }
-    return result;
+      return await result;
+    } finally {
+      activeRuns -= 1;
+      maybeResetWhenIdle();
+    }
   };
 
   runner.close = async () => {
+    clearTimeout(recoveryDrainTimer);
+    recoveryDrainTimer = null;
+    for (const tombstone of timedOutTurnStarts.values()) clearTimeout(tombstone.timer);
+    timedOutTurnStarts.clear();
     if (resetting) await resetting;
     if (!child) return;
     intentionalClose = true;
+    initialized = false;
     const closingChild = child;
     await new Promise((resolve) => {
       const timer = setTimeout(resolve, 2_000);
@@ -834,6 +985,24 @@ export function createAppServerRunner({
       closingChild.kill('SIGTERM');
     });
   };
+  runner.getStatus = () => ({
+    ready: Boolean(child && initialized && !pendingResetError && !resetting),
+    app_server_pid: child?.pid ?? null,
+    transport,
+    active_runs: activeRuns,
+    active_turns: turns.size,
+    pending_control_requests: pending.size,
+    recovery_pending: Boolean(pendingResetError || resetting),
+    app_server_resets: telemetry.appServerResets,
+    collateral_turns: telemetry.collateralTurns,
+    control_probe_failures: telemetry.controlProbeFailures,
+    control_timeouts: telemetry.controlTimeouts,
+    last_control_success_at: telemetry.lastControlSuccessAt,
+    last_reset_at: telemetry.lastResetAt,
+    last_reset_reason: telemetry.lastResetReason,
+    last_success_at: telemetry.lastSuccessAt,
+    upstream_reconnects: telemetry.upstreamReconnects,
+  });
   return runner;
 }
 
@@ -1100,9 +1269,11 @@ export function createBridgeServer({
       return;
     }
     if (request.method === 'GET' && request.url === '/healthz') {
+      const backendStatus = runner.getStatus?.() ?? null;
       sendJson(response, 200, {
-        status: 'ok',
+        status: backendStatus?.recovery_pending ? 'degraded' : 'ok',
         backend: 'codex-app-server',
+        bridge_pid: process.pid,
         models: MODEL_IDS,
         reasoning_effort: 'high',
         context_windows: Object.fromEntries(MODEL_IDS.map((model) => [
@@ -1110,6 +1281,7 @@ export function createBridgeServer({
           MODEL_SPECS[model].contextWindow,
         ])),
         concurrency: limiter.stats(),
+        backend_status: backendStatus,
       });
       return;
     }

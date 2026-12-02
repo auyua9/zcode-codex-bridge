@@ -22,6 +22,8 @@ When ZCode supplies host tools, the Codex thread runs read-only and built-in she
 - a working `codex` CLI with app-server support, or the Codex binary bundled with the ChatGPT desktop app
 - ZCode v4-compatible provider configuration
 
+The HTTP-only provider has been verified with Codex authenticated through ChatGPT. API-key-only Codex authentication is not yet covered by the runtime gate.
+
 No npm dependencies are required.
 
 ## Quick start
@@ -72,6 +74,8 @@ The service reads these environment variables:
 | `CODEX_BRIDGE_MAX_CONCURRENCY` | `2` in code, `4` in installer | Maximum active turns; extra requests queue. |
 | `CODEX_BRIDGE_MAX_PROMPT_BYTES` | model default | Prompt byte budget. |
 | `CODEX_BRIDGE_TIMEOUT_MS` | 45 minutes | Turn timeout. |
+| `CODEX_BRIDGE_TRANSPORT` | `http` | App-server upstream transport. Keep `http` to avoid proxy-sensitive Responses WebSocket reconnect storms. |
+| `CODEX_BRIDGE_LAUNCHD_LABEL` | `io.github.zcode-codex-bridge` | Optional existing LaunchAgent label to update in place. |
 
 To change the installed limit, set `CODEX_BRIDGE_MAX_CONCURRENCY` when running the installer again. Start with 4. Raise to 8 only after observing a persistent queue; a larger limit increases the number of in-flight requests affected by an app-server reset.
 
@@ -93,7 +97,8 @@ Example shape:
   "status": "ok",
   "backend": "codex-app-server",
   "reasoning_effort": "high",
-  "concurrency": { "active": 2, "queued": 0, "limit": 4 }
+  "concurrency": { "active": 2, "queued": 0, "limit": 4 },
+  "backend_status": { "transport": "http", "control_timeouts": 0, "app_server_resets": 0 }
 }
 ```
 
@@ -117,7 +122,9 @@ npm run test:coverage
 bash -n scripts/install-macos.sh
 ```
 
-The bridge uses one long-lived app-server process and one ephemeral thread per request. Thread IDs isolate session state, but the process remains a shared failure domain: a control timeout resets the process and fails all in-flight turns rather than risking ambiguous partial state.
+The bridge uses one long-lived app-server process and one ephemeral thread per request. Thread IDs isolate session state. A single control timeout is failed locally and followed by an independent control-plane probe; the shared process is reset only if that probe also fails and unrelated active turns have settled. Process exit, broken stdio, and initialization failure remain global failures.
+
+Before declaring a reconnect incident resolved, run `npm test` and then `CODEX_BRIDGE_API_KEY_FILE=/path/to/api-key npm run test:runtime`. The runtime gate requires three complete streaming responses over the HTTP-only provider with no new timeout, probe-failure, reset, or collateral-turn counters.
 
 ## License
 

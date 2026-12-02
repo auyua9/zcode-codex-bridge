@@ -30,7 +30,11 @@ allowed_roots=${CODEX_BRIDGE_ALLOWED_ROOTS:-"${workspace_root}"}
 provider_config=${ZCODE_PROVIDER_CONFIG:-"${HOME}/.zcode/v2/provider_config.json"}
 port=${CODEX_BRIDGE_PORT:-18744}
 max_concurrency=${CODEX_BRIDGE_MAX_CONCURRENCY:-4}
-label=io.github.zcode-codex-bridge
+label=${CODEX_BRIDGE_LAUNCHD_LABEL:-io.github.zcode-codex-bridge}
+if [[ ! "$label" =~ ^[A-Za-z0-9.-]+$ ]]; then
+  printf 'CODEX_BRIDGE_LAUNCHD_LABEL contains unsupported characters.\n' >&2
+  exit 1
+fi
 plist_path="${HOME}/Library/LaunchAgents/${label}.plist"
 service_target="gui/$(id -u)/${label}"
 
@@ -178,6 +182,8 @@ cat > "$plist_path" <<PLIST
     <string>${escaped_roots}</string>
     <key>CODEX_BRIDGE_MAX_CONCURRENCY</key>
     <string>${max_concurrency}</string>
+    <key>CODEX_BRIDGE_TRANSPORT</key>
+    <string>http</string>
     <key>CODEX_BRIDGE_PORT</key>
     <string>${port}</string>
     <key>PATH</key>

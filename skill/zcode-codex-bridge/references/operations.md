@@ -32,7 +32,19 @@ curl -fsS -H "Authorization: Bearer ${bridge_key}" \
   http://127.0.0.1:18744/healthz
 ```
 
-Expected fields include `status: ok`, the exposed models, `reasoning_effort: high`, and `concurrency.active/queued/limit`.
+Expected fields include `status: ok`, the exposed models, `reasoning_effort: high`, `concurrency.active/queued/limit`, and `backend_status.transport=http`. A green status with stale `last_success_at` or rising timeout/reset counters is not healthy.
+
+## Reconnect diagnosis
+
+Check the layers in order:
+
+1. Confirm the bridge port is listening and authenticated `/healthz` responds.
+2. Send one streaming completion. If the SSE role/header arrives but content stalls, the HTTP bridge is alive and the backend is stalled.
+3. Run a direct Codex control probe with the default provider and record any `Reconnecting`, `Connection reset by peer`, or HTTP fallback diagnostics.
+4. Run the same probe with a custom provider using `wire_api=responses`, `requires_openai_auth=true`, and `supports_websockets=false`. If only this probe succeeds cleanly, the WebSocket proxy path is the trigger.
+5. Identify the process actually listening on the configured system proxy port and inspect active sockets. A service restart at the same timestamp is correlation, not proof that current traffic traverses that service.
+
+Never fix this by only increasing the control timeout. That hides the trigger while preserving the shared-process blast radius.
 
 ## Concurrency sampling
 
@@ -55,6 +67,16 @@ After recovery, require all of the following:
 3. A streaming completion produces SSE data.
 4. ZCode can display commentary and host tool calls.
 5. The error log contains no unknown or invalid app-server configuration warnings.
+6. `backend_status` shows `transport=http`, `recovery_pending=false`, and no increase in control timeout, probe-failure, reset, or collateral-turn counters.
+
+Run the repeatable runtime gate with the installed key path:
+
+```bash
+CODEX_BRIDGE_API_KEY_FILE="${HOME}/.config/zcode-codex-bridge/api-key" \
+  npm run test:runtime
+```
+
+The gate performs an eight-request fan-out when the installed limit is eight, then three streaming completions across the exposed model variants. It rejects incomplete output, missing or changed process identities, queued work, non-idle recovery, or reconnect/timeout/reset counter increases.
 
 ## Publication gate
 

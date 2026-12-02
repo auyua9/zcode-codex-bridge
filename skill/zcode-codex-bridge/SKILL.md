@@ -23,10 +23,13 @@ Make ZCode behave like a native Codex client while keeping ZCode sessions isolat
 4. Verify `/healthz`, `/v1/models`, one streaming completion, one visible `TodoWrite` tool call when ZCode supplies that tool, and the process count. A healthy steady state has one bridge process and one Codex app-server process.
 5. When diagnosing missing progress, distinguish model latency from bridge/UI problems. ZCode uses streaming; confirm the first SSE event and tool-call chunks instead of relying on a non-streaming request.
 6. When tuning concurrency, sample `active`, `queued`, and `limit` for at least three minutes under representative load. Raise the limit only when `queued > 0` persists. Repeated full utilization without a queue means capacity is tight but not yet insufficient.
-7. Remember that sessions are logically isolated by app-server thread IDs, but share one app-server process. A control timeout fails all in-flight turns; raising concurrency increases that fail-stop blast radius without causing session data crossover.
+7. Keep the app-server transport on `http`. The bridge must define a per-thread provider with `supports_websockets=false`; changing a feature flag alone does not disable the Responses WebSocket transport.
+8. A single `thread/start` or `turn/start` timeout starts as a local failure and is followed by an independent control-plane probe. A failed `turn/interrupt` must enter controlled recovery because the backend turn may still be running. Restart the shared app-server only after unrelated active turns settle or the bounded drain expires. `initialize`, process exit, and broken stdio remain global failures.
+9. Treat `/healthz status=ok` as a process-liveness signal, not proof of upstream readiness. Also inspect `backend_status.transport`, `last_success_at`, `control_timeouts`, `control_probe_failures`, `app_server_resets`, and `collateral_turns`.
+10. For repeated “reconnecting,” separate three cases: bridge port unavailable; SSE headers arrive but no content; or direct Codex emits WebSocket reconnect/reset diagnostics. Confirm the active proxy owner and socket path before attributing the failure to a recently restarted proxy service.
 
 For exact commands, configuration fields, acceptance checks, and recovery steps, read [references/operations.md](references/operations.md).
 
 ## Completion evidence
 
-Report the installed limit, observed active/queued samples, test totals, live response status, bridge/app-server process counts, and any remaining availability risk. Do not collapse “file changed,” “service loaded,” and “end-to-end request succeeded” into one claim.
+Report the installed limit, observed active/queued samples, test totals, runtime-gate result, transport, timeout/reset counter deltas, live response status, bridge/app-server process counts, and any remaining availability risk. Do not collapse “file changed,” “service loaded,” and “end-to-end request succeeded” into one claim.

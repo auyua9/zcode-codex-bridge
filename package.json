@@ -6,7 +6,8 @@
   "type": "module",
   "scripts": {
     "test": "node --test bridge.test.mjs test/*.test.mjs",
-    "test:coverage": "node --test --experimental-test-coverage bridge.test.mjs test/*.test.mjs"
+    "test:coverage": "node --test --experimental-test-coverage bridge.test.mjs test/*.test.mjs",
+    "test:runtime": "node harness/check-runtime.mjs"
   },
   "engines": {
     "node": ">=22"
