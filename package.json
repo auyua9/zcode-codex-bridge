@@ -1,0 +1,15 @@
+{
+  "name": "zcode-codex-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Expose a local Codex app-server to ZCode through an OpenAI-compatible API.",
+  "type": "module",
+  "scripts": {
+    "test": "node --test bridge.test.mjs test/*.test.mjs",
+    "test:coverage": "node --test --experimental-test-coverage bridge.test.mjs test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "MIT"
+}

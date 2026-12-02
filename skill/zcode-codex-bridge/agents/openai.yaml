@@ -1,0 +1,4 @@
+interface:
+  display_name: "ZCode Codex Bridge"
+  short_description: "Install and verify Codex as a local ZCode provider"
+  default_prompt: "Use $zcode-codex-bridge to install or diagnose the local Codex provider for ZCode."

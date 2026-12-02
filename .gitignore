@@ -1,0 +1,9 @@
+.DS_Store
+node_modules/
+coverage/
+*.log
+api-key
+*.backup.*
+.env
+.env.*
+!/.env.example
