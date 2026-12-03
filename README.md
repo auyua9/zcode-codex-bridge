@@ -13,7 +13,7 @@ The bridge translates ZCode's OpenAI-compatible chat-completions requests into t
 - fixed `high` reasoning effort and explicit context-window metadata
 - bounded concurrency with visible `active`, `queued`, and `limit` health data
 
-When ZCode supplies host tools, the Codex thread runs read-only and built-in shell, browser, image, and multi-agent capabilities are disabled. This forces actions back through ZCode's tool layer instead of bypassing its UI.
+Codex threads default to `danger-full-access`, matching a locally trusted Codex session. Built-in browser, image, and multi-agent capabilities remain disabled when ZCode supplies host tools, so those actions continue through ZCode's visible tool layer. Set `CODEX_BRIDGE_SANDBOX_MODE=workspace-write` or `read-only` for a narrower deployment.
 
 ## Requirements
 
@@ -75,6 +75,7 @@ The service reads these environment variables:
 | `CODEX_BRIDGE_MAX_PROMPT_BYTES` | model default | Prompt byte budget. |
 | `CODEX_BRIDGE_TIMEOUT_MS` | 45 minutes | Turn timeout. |
 | `CODEX_BRIDGE_TRANSPORT` | `http` | App-server upstream transport. Keep `http` to avoid proxy-sensitive Responses WebSocket reconnect storms. |
+| `CODEX_BRIDGE_SANDBOX_MODE` | `danger-full-access` | Codex app-server sandbox. Use only on a trusted local machine. |
 | `CODEX_BRIDGE_LAUNCHD_LABEL` | `io.github.zcode-codex-bridge` | Optional existing LaunchAgent label to update in place. |
 
 To change the installed limit, set `CODEX_BRIDGE_MAX_CONCURRENCY` when running the installer again. Start with 4. Raise to 8 only after observing a persistent queue; a larger limit increases the number of in-flight requests affected by an app-server reset.
@@ -110,7 +111,7 @@ Monitor representative load rather than a single snapshot. Briefly reaching the 
 - The installer never puts the key in this repository or prints it.
 - Working directories extracted from prompts must resolve under configured roots.
 - Internal runner errors are not returned verbatim to HTTP clients.
-- With ZCode host tools present, Codex receives a read-only sandbox and cannot silently bypass those tools.
+- The app-server sandbox is controlled by `CODEX_BRIDGE_SANDBOX_MODE`; the default is full local access. When ZCode host tools are present, browser, image, and multi-agent actions still route through ZCode's visible tool layer.
 
 Do not commit `~/.zcode/v2/provider_config.json`, the generated key, logs, or session files.
 

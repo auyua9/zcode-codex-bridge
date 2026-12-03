@@ -39,11 +39,12 @@ test('exposes three verified Codex variants with fixed high effort', () => {
   assert.ok(args.includes('--ephemeral'));
   assert.ok(args.includes('--skip-git-repo-check'));
   assert.ok(args.includes('--sandbox'));
-  assert.ok(args.includes('workspace-write'));
+  assert.ok(args.includes('danger-full-access'));
   assert.ok(args.includes('approval_policy="never"'));
   assert.ok(args.includes('model_reasoning_effort="high"'));
   assert.ok(!args.some((arg) => arg.includes('xhigh')));
   assert.deepEqual(args.slice(-2), ['-m', 'gpt-5.6-sol']);
+  assert.ok(buildCodexArgs({ cwd: '/tmp', sandboxMode: 'read-only' }).includes('read-only'));
 });
 
 test('keeps the newest transcript while enforcing the prompt budget', () => {
@@ -334,6 +335,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     ready: true,
     app_server_pid: runner.getStatus().app_server_pid,
     transport: 'http',
+    sandbox_mode: 'danger-full-access',
     active_runs: 0,
     active_turns: 0,
     pending_control_requests: 0,
@@ -640,8 +642,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   assert.equal(runner.getStatus().app_server_resets, 1);
 });
 
-test('rejects transport typos instead of silently enabling WebSockets', () => {
+test('rejects transport and sandbox typos instead of silently weakening policy', () => {
   assert.throws(() => createAppServerRunner({ transport: 'htpp' }), /must be http/);
+  assert.throws(() => createAppServerRunner({ sandboxMode: 'full' }), /SANDBOX_MODE/);
+  assert.equal(createAppServerRunner({ sandboxMode: 'read-only' }).getStatus().sandbox_mode, 'read-only');
 });
 
 test('does not let a stale app-server close clobber the replacement process', async (t) => {
@@ -1063,7 +1067,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   assert.equal(state.threadStart.config['features.computer_use'], false);
   assert.equal(state.threadStart.config['features.image_generation'], false);
   assert.equal(state.threadStart.config.web_search, 'disabled');
-  assert.equal(state.threadStart.sandbox, 'read-only');
+  assert.equal(state.threadStart.sandbox, 'danger-full-access');
   assert.equal(state.turnStart.summary, 'auto');
   assert.deepEqual(state.threadStart.dynamicTools.map((tool) => tool.name), [
     'CreateWorkflow',

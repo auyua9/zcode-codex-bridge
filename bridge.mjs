@@ -24,6 +24,7 @@ const DEFAULT_CODEX_MODEL = 'gpt-5.6-sol';
 const DEFAULT_APP_SERVER_BIN = 'codex';
 const DEFAULT_TIMEOUT_MS = 45 * 60 * 1000;
 const MAX_STDOUT_BYTES = 16 * 1024 * 1024;
+const SANDBOX_MODES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
 const HTTP_PROVIDER_ID = 'zcode_http';
 const HTTP_PROVIDER = Object.freeze({
   name: 'OpenAI HTTP',
@@ -370,14 +371,21 @@ export function extractWorkingDirectory(messages, fallback = DEFAULT_CWD, allowe
     ?? process.cwd();
 }
 
-export function buildCodexArgs({ cwd, codexModel = DEFAULT_CODEX_MODEL }) {
+export function buildCodexArgs({
+  cwd,
+  codexModel = DEFAULT_CODEX_MODEL,
+  sandboxMode = process.env.CODEX_BRIDGE_SANDBOX_MODE || 'danger-full-access',
+}) {
+  if (!SANDBOX_MODES.has(sandboxMode)) {
+    throw new Error('CODEX_BRIDGE_SANDBOX_MODE must be read-only, workspace-write, or danger-full-access');
+  }
   return [
     'exec',
     '--ephemeral',
     '--json',
     '--skip-git-repo-check',
     '--sandbox',
-    'workspace-write',
+    sandboxMode,
     '-C',
     cwd,
     '-c',
@@ -416,9 +424,13 @@ export function createAppServerRunner({
   resetKillTimeoutMs = 2_000,
   recoveryDrainTimeoutMs = Math.min(60_000, timeoutMs),
   transport = process.env.CODEX_BRIDGE_TRANSPORT || 'http',
+  sandboxMode = process.env.CODEX_BRIDGE_SANDBOX_MODE || 'danger-full-access',
 } = {}) {
   if (transport !== 'http') {
     throw new Error('CODEX_BRIDGE_TRANSPORT must be http');
+  }
+  if (!SANDBOX_MODES.has(sandboxMode)) {
+    throw new Error('CODEX_BRIDGE_SANDBOX_MODE must be read-only, workspace-write, or danger-full-access');
   }
   let child = null;
   let starting = null;
@@ -888,7 +900,7 @@ export function createAppServerRunner({
       ephemeral: true,
       model: codexModel,
       ...(transport === 'http' ? { modelProvider: HTTP_PROVIDER_ID } : {}),
-      sandbox: dynamicTools.length > 0 ? 'read-only' : 'workspace-write',
+      sandbox: sandboxMode,
       ...(Object.keys(threadConfig).length > 0 ? { config: threadConfig } : {}),
     }, { signal });
     const threadId = threadResponse?.thread?.id;
@@ -989,6 +1001,7 @@ export function createAppServerRunner({
     ready: Boolean(child && initialized && !pendingResetError && !resetting),
     app_server_pid: child?.pid ?? null,
     transport,
+    sandbox_mode: sandboxMode,
     active_runs: activeRuns,
     active_turns: turns.size,
     pending_control_requests: pending.size,

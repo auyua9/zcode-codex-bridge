@@ -32,7 +32,7 @@ curl -fsS -H "Authorization: Bearer ${bridge_key}" \
   http://127.0.0.1:18744/healthz
 ```
 
-Expected fields include `status: ok`, the exposed models, `reasoning_effort: high`, `concurrency.active/queued/limit`, and `backend_status.transport=http`. A green status with stale `last_success_at` or rising timeout/reset counters is not healthy.
+Expected fields include `status: ok`, the exposed models, `reasoning_effort: high`, `concurrency.active/queued/limit`, `backend_status.transport=http`, and the intended `backend_status.sandbox_mode`. A green status with stale `last_success_at` or rising timeout/reset counters is not healthy.
 
 ## Reconnect diagnosis
 

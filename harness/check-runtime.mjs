@@ -6,6 +6,7 @@ const keyFile = process.env.CODEX_BRIDGE_API_KEY_FILE;
 const attempts = Number(process.env.CODEX_BRIDGE_RUNTIME_ATTEMPTS) || 3;
 const requestedConcurrency = Number(process.env.CODEX_BRIDGE_RUNTIME_CONCURRENCY) || 8;
 const requestTimeoutMs = Number(process.env.CODEX_BRIDGE_RUNTIME_TIMEOUT_MS) || 120_000;
+const expectedSandboxMode = process.env.CODEX_BRIDGE_EXPECT_SANDBOX_MODE || 'danger-full-access';
 const models = ['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'];
 
 if (!keyFile) throw new Error('CODEX_BRIDGE_API_KEY_FILE is required');
@@ -26,6 +27,9 @@ function assertHealthy(snapshot, phase) {
   if (snapshot.concurrency?.queued !== 0) throw new Error(`${phase}: queued requests remain`);
   if (snapshot.backend_status?.transport !== 'http') {
     throw new Error(`${phase}: app-server transport is not HTTP-only`);
+  }
+  if (snapshot.backend_status?.sandbox_mode !== expectedSandboxMode) {
+    throw new Error(`${phase}: sandbox mode is not ${expectedSandboxMode}`);
   }
   if (snapshot.backend_status?.recovery_pending) throw new Error(`${phase}: recovery is pending`);
 }
